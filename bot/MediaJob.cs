@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-sealed record MediaJob(long Chat, long User, int MessageId, string FileId, bool Video, long Size, int? TargetFps = null)
+sealed record MediaJob(long Chat, long User, int MessageId, string FileId, bool Video, long Size, int? TargetFps = null, int? Variant = null)
 {
     private static readonly HashSet<string> ImageTypes = new(StringComparer.OrdinalIgnoreCase)
         { "image/jpeg", "image/png", "image/webp", "image/bmp" };

@@ -35,6 +35,7 @@ var api = new TelegramApi(telegramHttp, token);
 var queue = Channel.CreateBounded<MediaJob>(new BoundedChannelOptions(QueueCapacity)
     { FullMode = BoundedChannelFullMode.Wait, SingleReader = true, SingleWriter = true });
 var inProgress = new ConcurrentDictionary<long, byte>();
+var pending = new ConcurrentDictionary<long, (MediaJob Job, int PreviewId, DateTimeOffset Expires)>();
 InlineStickerStore history;
 bool inlineEnabled;
 string botUsername;
@@ -129,7 +130,25 @@ async Task Handle(JsonElement message)
         (sender.TryGetProperty("is_bot", out var isBot) && isBot.GetBoolean())) return;
     long chatId = chat.GetProperty("id").GetInt64();
     long userId = sender.GetProperty("id").GetInt64();
-    if (chat.GetProperty("type").GetString() != "private")
+    bool privateChat = chat.GetProperty("type").GetString() == "private";
+    foreach (var entry in pending)
+        if (entry.Value.Expires <= DateTimeOffset.UtcNow)
+            pending.TryRemove(entry);
+    if (pending.TryGetValue(userId, out var selection) && selection.Job.Chat == chatId &&
+        message.TryGetProperty("text", out var choiceText) &&
+        (privateChat || (message.TryGetProperty("reply_to_message", out var reply) &&
+            reply.GetProperty("message_id").GetInt32() == selection.PreviewId)) &&
+        int.TryParse(choiceText.GetString()?.Trim(), out int choice))
+    {
+        if (choice is < 1 or > 4)
+        {
+            await api.Message(chatId, "Выберите вариант от 1 до 4.", ct);
+            return;
+        }
+        await Enqueue(selection.Job with { Variant = choice });
+        return;
+    }
+    if (!privateChat)
     {
         if (!IsAddressedToBot(message)) return;
         var groupJob = MediaJob.ParseInvocation(message, chatId, userId);
@@ -145,7 +164,7 @@ async Task Handle(JsonElement message)
     if (command == "/id") { await api.Message(chatId, $"Ваш Telegram ID: {userId}", ct); return; }
     if (command is "/start" or "/help")
     {
-        await api.Message(chatId, "Отправьте фото, видео, GIF или видеосообщение. Я удалю фон и верну стикер.\n" +
+        await api.Message(chatId, "Отправьте фото, видео, GIF или видеосообщение. Я покажу четыре варианта удаления фона. Ответьте числом от 1 до 4, чтобы получить стикер.\n" +
             "Подойдут также фото и видео, пересланные из других чатов.\n" +
             "Видео: первые 3 секунды, без звука. Максимальный входной размер — 20 МБ.\n" +
             "Укажите в подписи к видео число от 1 до 30, чтобы выбрать FPS стикера (например, 30).\n" +
@@ -183,9 +202,14 @@ async Task Enqueue(MediaJob job)
     try
     {
         string fpsInfo = job.TargetFps is int fps ? $", {fps} FPS" : "";
-        await api.Message(job.Chat, job.Video ? $"Готовлю видеостикер (первые 3 секунды{fpsInfo})…" : "Готовлю стикер…", ct);
+        await api.Message(job.Chat, job.Variant is null ? "Готовлю четыре варианта удаления фона…" :
+            job.Video ? $"Готовлю видеостикер (вариант {job.Variant}, первые 3 секунды{fpsInfo})…" :
+            $"Готовлю стикер (вариант {job.Variant})…", ct);
+        pending.TryRemove(job.User, out var previous);
         if (!queue.Writer.TryWrite(job))
         {
+            if (previous.Job is not null)
+                pending[job.User] = previous;
             inProgress.TryRemove(job.User, out _);
             await api.Message(job.Chat, "Очередь заполнена. Попробуйте чуть позже.", ct);
         }
@@ -224,8 +248,12 @@ async Task Consume()
             await using var stream = File.OpenRead(input);
             using var content = new StreamContent(stream);
             content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-            string url = $"{workerUrl}/v1/sticker/{(job.Video ? "video" : "photo")}";
-            if (job.TargetFps is int fps) url += $"?fps={fps}";
+            bool isPreview = job.Variant is null;
+            string url = $"{workerUrl}/v1/{(isPreview ? "preview" : "sticker")}/{(job.Video ? "video" : "photo")}";
+            var parameters = new List<string>();
+            if (job.TargetFps is int fps) parameters.Add($"fps={fps}");
+            if (job.Variant is int variant) parameters.Add($"variant={variant}");
+            if (parameters.Count > 0) url += "?" + string.Join("&", parameters);
             using var response = await workerHttp.PostAsync(url, content, ct);
             if (!response.IsSuccessStatusCode)
             {
@@ -240,11 +268,17 @@ async Task Consume()
                     error = "Сервис обработки занят или недоступен. Попробуйте позже.";
                 throw new InputException(error);
             }
-            int cap = job.Video ? 256_000 : 512_000;
-            string expectedMime = job.Video ? "video/webm" : "image/webp";
+            int cap = isPreview ? 2_000_000 : job.Video ? 256_000 : 512_000;
+            string expectedMime = isPreview ? "image/jpeg" : job.Video ? "video/webm" : "image/webp";
             var bytes = await response.Content.ReadAsByteArrayAsync(ct);
             if (response.Content.Headers.ContentType?.MediaType != expectedMime || bytes.Length == 0 || bytes.Length > cap)
-                throw new InputException("Сервис обработки вернул некорректный стикер.");
+                throw new InputException("Сервис обработки вернул некорректное изображение или стикер.");
+            if (isPreview)
+            {
+                int previewId = await api.SendPreview(job.Chat, job.MessageId, bytes, job.Video, ct);
+                pending[job.User] = (job, previewId, DateTimeOffset.UtcNow.AddMinutes(15));
+                continue;
+            }
             var sticker = await api.SendSticker(job.Chat, job.MessageId, bytes, job.Video, inlineEnabled, ct);
             try { history.Add(job.User, sticker); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)

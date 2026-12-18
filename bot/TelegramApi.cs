@@ -37,6 +37,22 @@ sealed class TelegramApi(HttpClient http, string token)
     public Task<JsonElement> Message(long chat, string text, CancellationToken ct) =>
         Call("sendMessage", new { chat_id = chat, text }, ct);
 
+    public async Task<int> SendPreview(long chat, int replyTo, byte[] result, bool video, CancellationToken ct)
+    {
+        using var form = new MultipartFormDataContent();
+        form.Add(new StringContent(chat.ToString(CultureInfo.InvariantCulture)), "chat_id");
+        form.Add(new StringContent(JsonSerializer.Serialize(new { message_id = replyTo, allow_sending_without_reply = true })), "reply_parameters");
+        form.Add(new StringContent((video ? "Предпросмотр первого кадра.\n" : "") +
+            "Агрессивность удаления фона:\n1 — щадящая\n2 — умеренная\n3 — высокая\n4 — максимальная\n\n" +
+            "X — объект не найден. Ответьте числом от 1 до 4 на эту картинку в течение 15 минут."), "caption");
+        using var photo = new ByteArrayContent(result);
+        photo.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+        form.Add(photo, "photo", "preview.jpg");
+        using var response = await http.PostAsync(Method("sendPhoto"), form, ct);
+        var sent = await Unpack("sendPhoto", response, ct);
+        return sent.GetProperty("message_id").GetInt32();
+    }
+
     public Task<JsonElement> AnswerInline(string queryId, IEnumerable<InlineSticker> stickers, CancellationToken ct) =>
         Call("answerInlineQuery", new
         {
