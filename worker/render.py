@@ -149,12 +149,12 @@ def encode_photo(canvas: Image.Image) -> bytes:
     raise StickerError("Не удалось сжать стикер до 512 КБ.")
 
 
-def encode_video(rendered_dir: Path, fps: int, work: Path) -> bytes:
+def encode_video(rendered_dir: Path, fps: int, work: Path, preserve_fps: bool = False) -> bytes:
     output = work / "sticker.webm"
     # Start with quality-focused constant-quality encoding; lower quality and FPS
     # only if needed. All attempts preserve dimensions and alpha.
     # A final conservative bitrate attempt targets the limit with a safety margin.
-    rates = list(dict.fromkeys([fps, min(fps, 15), min(fps, 12)]))
+    rates = [fps] if preserve_fps else list(dict.fromkeys([fps, min(fps, 15), min(fps, 12)]))
     source = str(rendered_dir / "%05d.png")
     def base(rate: int) -> list[str]:
         return [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -172,6 +172,8 @@ def encode_video(rendered_dir: Path, fps: int, work: Path) -> bytes:
     command(base(rate) + ["-b:v", "250k", "-crf", "63", str(output)], timeout=35)
     if output.stat().st_size <= VIDEO_LIMIT:
         return validate_video(output)
+    if preserve_fps:
+        raise StickerError(f"Не удалось сжать видео при {fps} FPS до 256 КБ. Укажите меньше FPS или пришлите более короткий фрагмент.")
     raise StickerError("Видео слишком сложное для лимита 256 КБ. Попробуйте более короткий фрагмент.")
 
 

@@ -19,6 +19,9 @@ from render import (PHOTO_LIMIT, VIDEO_LIMIT, FFMPEG, StickerError, decode_video
 
 
 class FakeModel:
+    is_cuda = False
+    device = "cpu"
+
     def __init__(self):
         pass
 
@@ -74,6 +77,15 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(StickerError):
             shared_crop([Image.new("L", (200, 200))], (200, 200))
 
+    def test_device_video_defaults(self):
+        with patch.object(service, "FPS", None), patch.object(service, "VIDEO_SIDE", None):
+            with patch.object(service, "models", FakeModel()):
+                self.assertEqual(service.video_settings(), (10, 384))
+            cuda_model = FakeModel()
+            cuda_model.is_cuda = True
+            with patch.object(service, "models", cuda_model):
+                self.assertEqual(service.video_settings(), (20, 768))
+
     def test_video_alpha_and_limits(self):
         rendered = self.work / "rendered"
         rendered.mkdir()
@@ -104,9 +116,13 @@ class PipelineTests(unittest.TestCase):
                         "-pix_fmt", "yuv420p", str(input_video)], check=True)
         frames = decode_video(input_video, self.work / "decoded", 20, 384)
         self.assertEqual(len(frames), 60)
-        with patch.object(service, "GpuModels", FakeModel), patch.object(service, "FPS", 10), patch.object(service, "VIDEO_SIDE", 384):
+        with patch.object(service, "StickerModels", FakeModel), patch.object(service, "FPS", 10), patch.object(service, "VIDEO_SIDE", 384):
             with TestClient(service.app) as client:
-                self.assertTrue(client.get("/health").json()["ready"])
+                health = client.get("/health").json()
+                self.assertTrue(health["ready"])
+                self.assertEqual(health["device"], "cpu")
+                self.assertEqual(health["video_fps"], 10)
+                self.assertEqual(health["video_side"], 384)
                 response = client.post("/v1/sticker/video", content=input_video.read_bytes())
                 self.assertEqual(response.status_code, 200, response.text[:100] if response.status_code != 200 else "")
                 self.assertEqual(response.headers["content-type"], "video/webm")
@@ -114,9 +130,17 @@ class PipelineTests(unittest.TestCase):
                 saved = self.work / "api.webm"
                 saved.write_bytes(response.content)
                 self.assertLessEqual(float(probe(saved)["format"]["duration"]), 3)
+                self.assertEqual(probe(saved)["streams"][0]["avg_frame_rate"], "10/1")
+                response = client.post("/v1/sticker/video?fps=30", content=input_video.read_bytes())
+                self.assertEqual(response.status_code, 200)
+                saved.write_bytes(response.content)
+                self.assertEqual(probe(saved)["streams"][0]["avg_frame_rate"], "30/1")
+                self.assertEqual(client.get("/health").json()["video_fps"], 10)
+                for invalid in (0, 31, "abc"):
+                    self.assertEqual(client.post(f"/v1/sticker/video?fps={invalid}", content=b"").status_code, 422)
 
     def test_http_photo_and_errors(self):
-        with patch.object(service, "GpuModels", FakeModel):
+        with patch.object(service, "StickerModels", FakeModel):
             with TestClient(service.app) as client:
                 buffer = io.BytesIO()
                 Image.new("RGB", (320, 240), "green").save(buffer, "JPEG")
