@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 bot/bin/
 bot/obj/
+bot/.idea/
 .env
 *.pth
 *.safetensors

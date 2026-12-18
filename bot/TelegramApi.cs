@@ -37,6 +37,16 @@ sealed class TelegramApi(HttpClient http, string token)
     public Task<JsonElement> Message(long chat, string text, CancellationToken ct) =>
         Call("sendMessage", new { chat_id = chat, text }, ct);
 
+    public Task<JsonElement> AnswerInline(string queryId, IEnumerable<InlineSticker> stickers, CancellationToken ct) =>
+        Call("answerInlineQuery", new
+        {
+            inline_query_id = queryId,
+            results = stickers.Select(sticker => new { type = "sticker", id = sticker.Id, sticker_file_id = sticker.FileId }).ToArray(),
+            is_personal = true,
+            cache_time = 0,
+            button = new { text = "Создать новый стикер", start_parameter = "create" }
+        }, ct);
+
     public async Task Download(string fileId, string destination, long limit, CancellationToken ct)
     {
         var file = await Call("getFile", new { file_id = fileId }, ct);
@@ -63,16 +73,24 @@ sealed class TelegramApi(HttpClient http, string token)
         }
     }
 
-    public async Task SendSticker(long chat, int replyTo, byte[] result, bool video, CancellationToken ct)
+    public async Task<InlineSticker> SendSticker(long chat, int replyTo, byte[] result, bool video, bool inlineEnabled, CancellationToken ct)
     {
         using var form = new MultipartFormDataContent();
         form.Add(new StringContent(chat.ToString(CultureInfo.InvariantCulture)), "chat_id");
         form.Add(new StringContent(JsonSerializer.Serialize(new { message_id = replyTo, allow_sending_without_reply = true })), "reply_parameters");
+        if (inlineEnabled)
+            form.Add(new StringContent(JsonSerializer.Serialize(new
+            {
+                inline_keyboard = new[] { new[] { new { text = "Отправить в другой чат", switch_inline_query = "" } } }
+            })), "reply_markup");
         using var sticker = new ByteArrayContent(result);
         sticker.Headers.ContentType = new MediaTypeHeaderValue(video ? "video/webm" : "image/webp");
         form.Add(sticker, "sticker", video ? "sticker.webm" : "sticker.webp");
         using var response = await http.PostAsync(Method("sendSticker"), form, ct);
-        await Unpack("sendSticker", response, ct);
+        var sent = await Unpack("sendSticker", response, ct);
+        var media = sent.GetProperty("sticker");
+        return new InlineSticker(Guid.NewGuid().ToString("N"), media.GetProperty("file_id").GetString()!,
+            media.GetProperty("file_unique_id").GetString()!, video);
     }
 }
 sealed class InputException(string message) : Exception(message);

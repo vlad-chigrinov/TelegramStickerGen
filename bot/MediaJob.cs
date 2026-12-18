@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-sealed record MediaJob(long Chat, long User, int MessageId, string FileId, bool Video, long Size)
+sealed record MediaJob(long Chat, long User, int MessageId, string FileId, bool Video, long Size, int? TargetFps = null)
 {
     private static readonly HashSet<string> ImageTypes = new(StringComparer.OrdinalIgnoreCase)
         { "image/jpeg", "image/png", "image/webp", "image/bmp" };
@@ -10,6 +10,33 @@ sealed record MediaJob(long Chat, long User, int MessageId, string FileId, bool 
         { ".jpg", ".jpeg", ".png", ".webp", ".bmp" };
     private static readonly HashSet<string> VideoExt = new(StringComparer.OrdinalIgnoreCase)
         { ".gif", ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v" };
+
+    public static MediaJob? ParseInvocation(JsonElement message, long chat, long user)
+    {
+        var job = Parse(message, chat, user);
+        if (job is null && message.TryGetProperty("reply_to_message", out var reply))
+            job = Parse(reply, chat, user);
+        return job is null ? null : job with
+        {
+            MessageId = message.GetProperty("message_id").GetInt32(),
+            TargetFps = job.Video ? ParseFps(message) ?? job.TargetFps : null
+        };
+    }
+
+    private static int? ParseFps(JsonElement message)
+    {
+        string text = message.TryGetProperty("caption", out var caption) ? caption.GetString() ?? "" :
+            message.TryGetProperty("text", out var body) ? body.GetString() ?? "" : "";
+        var words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 2 && (words[0].StartsWith('@') || words[0].Equals("/sticker", StringComparison.OrdinalIgnoreCase) ||
+            words[0].StartsWith("/sticker@", StringComparison.OrdinalIgnoreCase)))
+            text = words[1];
+        else
+            text = text.Trim();
+        if (int.TryParse(text, out int fps)) return fps;
+        // An integer too large for Int32 is an invalid FPS, not an ordinary caption.
+        return System.Text.RegularExpressions.Regex.IsMatch(text, @"^[+-]?[0-9]+$") ? 0 : null;
+    }
 
     public static MediaJob? Parse(JsonElement message, long chat, long user)
     {
@@ -37,6 +64,7 @@ sealed record MediaJob(long Chat, long User, int MessageId, string FileId, bool 
         else return null;
         return new(chat, user, message.GetProperty("message_id").GetInt32(),
             media.GetProperty("file_id").GetString()!, video,
-            media.TryGetProperty("file_size", out var s) ? s.GetInt64() : 0);
+            media.TryGetProperty("file_size", out var s) ? s.GetInt64() : 0,
+            video ? ParseFps(message) : null);
     }
 }
