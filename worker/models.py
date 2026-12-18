@@ -4,7 +4,7 @@ import os
 import numpy as np
 from PIL import Image, ImageChops
 
-from render import RESAMPLE, StickerError, clean_alpha
+from render import RESAMPLE, StickerError, clean_alpha, removal_alpha
 
 MAT_MODEL = os.getenv("MATANYONE_MODEL", "PeiqingYang/MatAnyone")
 
@@ -79,9 +79,9 @@ class StickerModels:
             mask = ImageChops.multiply(mask, photo.getchannel("A"))
         return clean_alpha(mask)
 
-    def video_alphas(self, frames: list[Image.Image]) -> list[Image.Image]:
+    def video_alphas(self, frames: list[Image.Image], variant: int = 1) -> list[Image.Image]:
         torch = self.torch
-        first = self.photo_alpha(frames[0])
+        first = removal_alpha(self.photo_alpha(frames[0]), variant)
         seed = np.asarray(first)
         binary = (seed >= 128).astype(np.uint8) * 255
         if np.count_nonzero(binary) < 16:

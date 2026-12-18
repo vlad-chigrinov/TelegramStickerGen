@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps, UnidentifiedImageError
 
 CANVAS = 512
 PHOTO_LIMIT = 512_000
@@ -46,7 +46,7 @@ def probe(path: Path, input_file: bool = False) -> dict:
     return json.loads(data)
 
 
-def decode_video(source: Path, frame_dir: Path, fps: int, max_side: int) -> list[Path]:
+def decode_video(source: Path, frame_dir: Path, fps: int, max_side: int, first_only: bool = False) -> list[Path]:
     info = probe(source, input_file=True)
     stream = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), None)
     if not stream:
@@ -60,7 +60,7 @@ def decode_video(source: Path, frame_dir: Path, fps: int, max_side: int) -> list
              "-threads", "2", "-i", str(source), "-map", "0:v:0", "-an", "-sn", "-dn",
              "-t", "3", "-vf",
              f"fps={fps}:start_time=0,scale={max_side}:{max_side}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
-             "-frames:v", str(3 * fps), "-threads", "2", "-start_number", "0",
+             "-frames:v", str(1 if first_only else 3 * fps), "-threads", "2", "-start_number", "0",
              str(frame_dir / "%05d.png")], timeout=45)
     frames = sorted(frame_dir.glob("*.png"))
     if not frames:
@@ -87,6 +87,53 @@ def load_photo(path: Path) -> Image.Image:
 def clean_alpha(alpha: Image.Image) -> Image.Image:
     # Remove tiny numerical residuals without making semi-transparent edges binary.
     return alpha.convert("L").point(lambda x: 0 if x < 8 else 255 if x > 247 else x)
+
+
+def removal_alpha(alpha: Image.Image, variant: int, original: Image.Image | None = None) -> Image.Image:
+    """Increasing levels remove progressively less confident foreground pixels."""
+    radius = max(1, round(max(alpha.size) / 256))
+    cutoff, erosion = [(0, 0), (40, 0), (85, radius), (140, 2 * radius)][variant - 1]
+    if erosion:
+        alpha = alpha.filter(ImageFilter.MinFilter(2 * erosion + 1))
+    if cutoff:
+        alpha = alpha.point(lambda x: max(0, round((x - cutoff) * 255 / (255 - cutoff))))
+    if original is not None and original.mode == "RGBA":
+        alpha = ImageChops.darker(alpha, original.getchannel("A"))
+    return clean_alpha(alpha)
+
+
+def preview_grid(src: Image.Image, alpha: Image.Image, outline: int) -> bytes:
+    size = 320
+    header = 38
+    grid = Image.new("RGB", (size * 2, (size + header) * 2), "#252c35")
+    checker = Image.new("RGBA", (size, size), "#d8dce2")
+    draw = ImageDraw.Draw(checker)
+    for y in range(0, size, 20):
+        for x in range(0, size, 20):
+            if (x // 20 + y // 20) % 2:
+                draw.rectangle((x, y, x + 19, y + 19), fill="#aeb6c1")
+    labels = ImageDraw.Draw(grid)
+    font = ImageFont.load_default(size=25)
+    masks = [removal_alpha(alpha, variant, src) for variant in range(1, 5)]
+    # Keep the object at the same scale in all tiles to make edge differences visible.
+    crop = shared_crop([masks[0]], src.size)
+    for variant in range(1, 5):
+        x = ((variant - 1) % 2) * size
+        y = ((variant - 1) // 2) * (size + header)
+        mask = masks[variant - 1]
+        try:
+            shared_crop([mask], src.size)
+            tile = render_frame(rgba_frame(src, mask), crop, outline)
+            tile = tile.resize((size, size), RESAMPLE)
+            panel = Image.alpha_composite(checker, tile)
+        except StickerError:
+            panel = checker
+        grid.paste(panel.convert("RGB"), (x, y + header))
+        label = f"{variant}" if panel is not checker else f"{variant} (X)"
+        labels.text((x + size // 2, y + header // 2), label, font=font, anchor="mm", fill="white")
+    buffer = io.BytesIO()
+    grid.save(buffer, "JPEG", quality=92)
+    return buffer.getvalue()
 
 
 def rgba_frame(rgb: Image.Image, alpha: Image.Image) -> Image.Image:

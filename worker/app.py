@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from models import StickerModels
 from render import (StickerError, decode_video, encode_photo, encode_video, load_photo,
-                    render_frame, rgba_frame, shared_crop)
+                    preview_grid, removal_alpha, render_frame, rgba_frame, shared_crop)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("worker")
@@ -55,11 +55,23 @@ async def health():
             "video_fps": fps, "video_side": side}
 
 
-def generate(kind: str, source: Path, work: Path, target_fps: int | None = None) -> bytes:
+def preview(kind: str, source: Path, work: Path, target_fps: int | None = None) -> bytes:
     assert models is not None
     if kind == "photo":
         src = load_photo(source)
-        alpha = models.photo_alpha(src)
+    else:
+        fps, side = video_settings()
+        path = decode_video(source, work / "decoded", target_fps or fps, side, first_only=True)[0]
+        with Image.open(path) as frame:
+            src = frame.convert("RGB")
+    return preview_grid(src, models.photo_alpha(src), OUTLINE)
+
+
+def generate(kind: str, source: Path, work: Path, target_fps: int | None = None, variant: int = 1) -> bytes:
+    assert models is not None
+    if kind == "photo":
+        src = load_photo(source)
+        alpha = removal_alpha(models.photo_alpha(src), variant, src)
         crop = shared_crop([alpha], src.size)
         return encode_photo(render_frame(rgba_frame(src, alpha), crop, OUTLINE))
     fps, side = video_settings()
@@ -70,7 +82,7 @@ def generate(kind: str, source: Path, work: Path, target_fps: int | None = None)
     for path in paths:
         with Image.open(path) as frame:
             frames.append(frame.convert("RGB"))
-    alphas = models.video_alphas(frames)
+    alphas = [removal_alpha(alpha, variant) for alpha in models.video_alphas(frames, variant)]
     if len(alphas) != len(frames):
         raise RuntimeError("Model returned wrong number of masks")
     crop = shared_crop(alphas, frames[0].size)
@@ -83,7 +95,18 @@ def generate(kind: str, source: Path, work: Path, target_fps: int | None = None)
 
 @app.post("/v1/sticker/{kind}")
 async def sticker(kind: Literal["photo", "video"], request: Request,
-                  fps: Annotated[int | None, Query(ge=1, le=30)] = None):
+                  fps: Annotated[int | None, Query(ge=1, le=30)] = None,
+                  variant: Annotated[int, Query(ge=1, le=4)] = 1):
+    return await process(kind, request, fps, variant, False)
+
+
+@app.post("/v1/preview/{kind}")
+async def sticker_preview(kind: Literal["photo", "video"], request: Request,
+                          fps: Annotated[int | None, Query(ge=1, le=30)] = None):
+    return await process(kind, request, fps, 1, True)
+
+
+async def process(kind: str, request: Request, fps: int | None, variant: int, is_preview: bool):
     if models is None:
         raise HTTPException(503, "Модели ещё загружаются.")
     if gate.locked():
@@ -105,9 +128,13 @@ async def sticker(kind: Literal["photo", "video"], request: Request,
                         file.write(chunk)
                 if total == 0:
                     raise HTTPException(422, "Файл пуст.")
-                data = await run_in_threadpool(generate, kind, source, work, fps)
+                if is_preview:
+                    data = await run_in_threadpool(preview, kind, source, work, fps)
+                else:
+                    data = await run_in_threadpool(generate, kind, source, work, fps, variant)
             log.info("%s: %d bytes -> %d bytes, %.2fs", kind, total, len(data), time.perf_counter() - start)
-            return Response(data, media_type="image/webp" if kind == "photo" else "video/webm",
+            return Response(data, media_type="image/jpeg" if is_preview else
+                            "image/webp" if kind == "photo" else "video/webm",
                             headers={"Cache-Control": "no-store"})
         except HTTPException:
             raise

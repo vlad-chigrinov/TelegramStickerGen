@@ -8,14 +8,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
 import app as service
 from render import (PHOTO_LIMIT, VIDEO_LIMIT, FFMPEG, StickerError, decode_video, encode_photo,
-                    encode_video, probe, render_frame, rgba_frame, shared_crop)
+                    encode_video, probe, removal_alpha, render_frame, rgba_frame, shared_crop)
 
 
 class FakeModel:
@@ -31,7 +31,7 @@ class FakeModel:
                                      3 * photo.width // 4, 3 * photo.height // 4), fill=255)
         return img
 
-    def video_alphas(self, frames):
+    def video_alphas(self, frames, variant=1):
         return [self.photo_alpha(frame) for frame in frames]
 
     def recover(self):
@@ -76,6 +76,15 @@ class PipelineTests(unittest.TestCase):
     def test_empty_mask(self):
         with self.assertRaises(StickerError):
             shared_crop([Image.new("L", (200, 200))], (200, 200))
+
+    def test_removal_aggressiveness(self):
+        alpha = Image.new("L", (320, 240))
+        ImageDraw.Draw(alpha).ellipse((40, 40, 280, 200), fill=255)
+        alpha = alpha.filter(ImageFilter.GaussianBlur(8))
+        masks = [removal_alpha(alpha, level) for level in range(1, 5)]
+        for weaker, stronger in zip(masks, masks[1:]):
+            self.assertIsNone(ImageChops.subtract(stronger, weaker).getbbox())
+            self.assertIsNotNone(ImageChops.subtract(weaker, stronger).getbbox())
 
     def test_device_video_defaults(self):
         with patch.object(service, "FPS", None), patch.object(service, "VIDEO_SIDE", None):
@@ -123,6 +132,9 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(health["device"], "cpu")
                 self.assertEqual(health["video_fps"], 10)
                 self.assertEqual(health["video_side"], 384)
+                preview = client.post("/v1/preview/video?fps=30", content=input_video.read_bytes())
+                self.assertEqual(preview.status_code, 200)
+                self.assertEqual(preview.headers["content-type"], "image/jpeg")
                 response = client.post("/v1/sticker/video", content=input_video.read_bytes())
                 self.assertEqual(response.status_code, 200, response.text[:100] if response.status_code != 200 else "")
                 self.assertEqual(response.headers["content-type"], "video/webm")
@@ -131,7 +143,7 @@ class PipelineTests(unittest.TestCase):
                 saved.write_bytes(response.content)
                 self.assertLessEqual(float(probe(saved)["format"]["duration"]), 3)
                 self.assertEqual(probe(saved)["streams"][0]["avg_frame_rate"], "10/1")
-                response = client.post("/v1/sticker/video?fps=30", content=input_video.read_bytes())
+                response = client.post("/v1/sticker/video?fps=30&variant=3", content=input_video.read_bytes())
                 self.assertEqual(response.status_code, 200)
                 saved.write_bytes(response.content)
                 self.assertEqual(probe(saved)["streams"][0]["avg_frame_rate"], "30/1")
@@ -144,6 +156,15 @@ class PipelineTests(unittest.TestCase):
             with TestClient(service.app) as client:
                 buffer = io.BytesIO()
                 Image.new("RGB", (320, 240), "green").save(buffer, "JPEG")
+                preview = client.post("/v1/preview/photo", content=buffer.getvalue())
+                self.assertEqual(preview.status_code, 200)
+                with Image.open(io.BytesIO(preview.content)) as grid:
+                    self.assertEqual(grid.format, "JPEG")
+                    self.assertEqual(grid.size, (640, 716))
+                variants = [client.post(f"/v1/sticker/photo?variant={n}", content=buffer.getvalue()) for n in range(1, 5)]
+                self.assertTrue(all(result.status_code == 200 for result in variants))
+                self.assertGreater(len(set(result.content for result in variants)), 1)
+                self.assertEqual(client.post("/v1/sticker/photo?variant=5", content=buffer.getvalue()).status_code, 422)
                 r = client.post("/v1/sticker/photo", content=buffer.getvalue())
                 self.assertEqual(r.status_code, 200)
                 self.assertEqual(r.headers["content-type"], "image/webp")
